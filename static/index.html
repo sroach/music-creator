@@ -135,6 +135,7 @@
 
         input[type="text"],
         input[type="number"],
+        select,
         textarea {
             width: 100%;
             padding: var(--space-3) var(--space-4);
@@ -149,12 +150,14 @@
 
         input[type="text"]:hover,
         input[type="number"]:hover,
+        select:hover,
         textarea:hover {
             border-color: var(--color-border-hover);
         }
 
         input[type="text"]:focus,
         input[type="number"]:focus,
+        select:focus,
         textarea:focus {
             outline: none;
             border-color: var(--color-primary);
@@ -734,6 +737,12 @@
                 </div>
 
                 <div class="form-group">
+                    <label for="tags">Tags</label>
+                    <input type="text" id="tags" name="tags" placeholder="e.g. indie pop, acoustic, dreamy">
+                    <p class="hint">Enter one or more tags separated by commas.</p>
+                </div>
+
+                <div class="form-group">
                     <label for="prompt">Style Prompt</label>
                     <textarea id="prompt" name="prompt" rows="3" placeholder="e.g. indie pop, soft male vocal, warm acoustic guitar, dreamy synth pads, 100 BPM" required></textarea>
                     <p class="hint">Describe the music style, instrumentation, vocal type, and mood.</p>
@@ -770,6 +779,26 @@
                         <label for="bpm">BPM</label>
                         <input type="number" id="bpm" name="bpm" value="120" min="40" max="240">
                     </div>
+                </div>
+
+                <div class="row">
+                    <div class="form-group">
+                        <label for="localModel">Local ACE-Step Model</label>
+                        <select id="localModel" name="local_model">
+                            <option value="acestep-v15-turbo">Turbo (fast, CFG ignored)</option>
+                            <option value="acestep-v15-base">Base (CFG supported)</option>
+                            <option value="acestep-v15-sft">SFT (CFG supported)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="inferenceSteps">Inference Steps</label>
+                        <input type="number" id="inferenceSteps" name="inference_steps" value="8" min="1" max="20">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="guidanceScale">CFG / Guidance Scale</label>
+                    <input type="number" id="guidanceScale" name="guidance_scale" value="6.0" min="1" max="15" step="0.1" disabled>
+                    <p class="hint">Local API only. Turbo ignores CFG and is optimized for about 8 steps; Base/SFT supports CFG. Try 6.0 guidance and 60 steps with Base/SFT. Cloud generation ignores these controls.</p>
                 </div>
 
                 <button type="submit" class="btn" id="submitBtn">Generate Song</button>
@@ -883,7 +912,24 @@
         const status = document.getElementById('status');
         const submitBtn = document.getElementById('submitBtn');
         const songList = document.getElementById('songList');
+        const localModelInput = document.getElementById('localModel');
+        const inferenceStepsInput = document.getElementById('inferenceSteps');
+        const guidanceScaleInput = document.getElementById('guidanceScale');
         let existingSongs = [];
+
+        let previousModelIsTurbo = localModelInput.value === 'acestep-v15-turbo';
+        localModelInput.addEventListener('change', () => {
+            const modelIsTurbo = localModelInput.value === 'acestep-v15-turbo';
+            if (modelIsTurbo !== previousModelIsTurbo) {
+                const previousDefaultSteps = previousModelIsTurbo ? 8 : 60;
+                if (Number(inferenceStepsInput.value) === previousDefaultSteps) {
+                    inferenceStepsInput.value = modelIsTurbo ? 8 : 60;
+                }
+            }
+            inferenceStepsInput.max = modelIsTurbo ? 20 : 200;
+            guidanceScaleInput.disabled = modelIsTurbo;
+            previousModelIsTurbo = modelIsTurbo;
+        });
 
         // Build the base URL from the browser's current context (origin + path prefix).
         // Used for generating playlist URLs that match the browser's address.
@@ -1182,10 +1228,16 @@
             const payload = {
                 song_name: document.getElementById('songName').value.trim(),
                 artist: document.getElementById('artist').value.trim() || 'AI Generated',
+                tags: document.getElementById('tags').value.split(',').map(tag => tag.trim()).filter(Boolean),
                 prompt: document.getElementById('prompt').value.trim(),
                 lyrics: document.getElementById('lyrics').value.trim(),
                 duration: parseInt(document.getElementById('duration').value) || 180,
-                bpm: parseInt(document.getElementById('bpm').value) || 120
+                bpm: parseInt(document.getElementById('bpm').value) || 120,
+                local_model: localModelInput.value,
+                inference_steps: parseInt(inferenceStepsInput.value, 10) || null,
+                guidance_scale: localModelInput.value === 'acestep-v15-turbo'
+                    ? null
+                    : (parseFloat(guidanceScaleInput.value) || null)
             };
 
             // Check if song name already exists
@@ -1222,6 +1274,9 @@
                 const decoder = new TextDecoder();
                 let buffer = '';
                 let generationComplete = false;
+                let generationErrorReceived = false;
+                let currentEvent = 'message';
+                let currentData = '';
 
                 while (true) {
                     const { done, value } = await reader.read();
@@ -1232,9 +1287,6 @@
                     // Process complete SSE events
                     const lines = buffer.split('\n');
                     buffer = lines.pop() || '';
-
-                    let currentEvent = 'message';
-                    let currentData = '';
 
                     for (const line of lines) {
                         if (line.startsWith('event: ')) {
@@ -1294,17 +1346,19 @@
                                     // Refresh the song list
                                     loadSongs();
                                 } else if (currentEvent === 'error') {
+                                    generationErrorReceived = true;
                                     showStatus('error', data.error || 'Generation failed');
                                 }
                             } catch (e) {
                                 // Ignore JSON parse errors for partial data
                             }
                             currentData = '';
+                            currentEvent = 'message';
                         }
                     }
                 }
 
-                if (!generationComplete) {
+                if (!generationComplete && !generationErrorReceived) {
                     showStatus('error', 'Generation completed but no result received');
                 }
             } catch (err) {

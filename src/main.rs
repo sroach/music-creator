@@ -88,6 +88,8 @@ struct LocalReleaseTaskRequest {
     thinking: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     inference_steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance_scale: Option<f32>,
     #[serde(default)]
     batch_size: u32,
 }
@@ -158,12 +160,20 @@ struct LocalTaskResult {
 struct GenerateRequest {
     song_name: String,
     artist: String,
+    #[serde(default)]
+    tags: Vec<String>,
     lyrics: String,
     prompt: String,
     #[serde(default = "default_duration")]
     duration: u32,
     #[serde(default = "default_bpm")]
     bpm: u32,
+    #[serde(default = "default_local_model")]
+    local_model: String,
+    #[serde(default)]
+    inference_steps: Option<u32>,
+    #[serde(default)]
+    guidance_scale: Option<f32>,
 }
 
 fn default_duration() -> u32 {
@@ -172,6 +182,49 @@ fn default_duration() -> u32 {
 
 fn default_bpm() -> u32 {
     120
+}
+
+fn default_local_model() -> String {
+    "acestep-v15-turbo".to_string()
+}
+
+fn validate_local_generation_settings(req: &GenerateRequest) -> Result<(), String> {
+    let max_steps = match req.local_model.as_str() {
+        "acestep-v15-turbo" => 20,
+        "acestep-v15-base" | "acestep-v15-sft" => 200,
+        _ => return Err("Unsupported local ACE-Step model".to_string()),
+    };
+
+    if let Some(steps) = req.inference_steps {
+        if !(1..=max_steps).contains(&steps) {
+            return Err(format!(
+                "Inference steps must be between 1 and {} for {}",
+                max_steps, req.local_model
+            ));
+        }
+    }
+
+    if let Some(scale) = req.guidance_scale {
+        if !scale.is_finite() || !(1.0..=15.0).contains(&scale) {
+            return Err("Guidance scale must be between 1.0 and 15.0".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.into_iter()
+        .filter_map(|tag| {
+            let tag = tag.trim().to_string();
+            if tag.is_empty() || !seen.insert(tag.to_lowercase()) {
+                None
+            } else {
+                Some(tag)
+            }
+        })
+        .collect()
 }
 
 
@@ -268,6 +321,7 @@ pub struct SongEntry {
     filename: String,
     song_name: String,
     artist: String,
+    tags: Vec<String>,
     created_at: String,
     file_size_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -281,8 +335,11 @@ pub struct SongEntry {
 struct SongDetails {
     song_name: String,
     artist: String,
+    tags: Vec<String>,
     prompt: String,
     lyrics: String,
+    #[serde(flatten)]
+    metadata_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Metadata saved alongside the MP3
@@ -290,6 +347,8 @@ struct SongDetails {
 struct SongMetadata {
     song_name: String,
     artist: String,
+    #[serde(default)]
+    tags: Vec<String>,
     prompt: String,
     lyrics: String,
     duration: u32,
@@ -386,6 +445,9 @@ async fn generate(
 
     // Branch based on API mode
     if state.local_api {
+        if let Err(error) = validate_local_generation_settings(&req) {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
         generate_local(state, req)
     } else {
         generate_cloud(state, req)
@@ -478,6 +540,7 @@ fn generate_cloud(
     let accepted_dir = state.accepted_dir.clone();
     let song_name = req.song_name.clone();
     let artist = req.artist.clone();
+    let tags = normalize_tags(req.tags.clone());
     let prompt = req.prompt.clone();
     let lyrics = req.lyrics.clone();
     let duration = req.duration;
@@ -724,6 +787,7 @@ fn generate_cloud(
         let metadata = SongMetadata {
             song_name,
             artist,
+            tags,
             prompt,
             lyrics,
             duration,
@@ -792,10 +856,18 @@ fn generate_local(
     let accepted_dir = state.accepted_dir.clone();
     let song_name = req.song_name.clone();
     let artist = req.artist.clone();
+    let tags = normalize_tags(req.tags.clone());
     let prompt = req.prompt.clone();
     let lyrics = req.lyrics.clone();
     let duration = req.duration;
     let bpm = req.bpm;
+    let model = req.local_model.clone();
+    let inference_steps = req.inference_steps;
+    let guidance_scale = if model == "acestep-v15-turbo" {
+        None
+    } else {
+        req.guidance_scale
+    };
 
     let lyrics_preview: String = lyrics.chars().take(100).collect();
     println!("\n============================================================");
@@ -803,6 +875,10 @@ fn generate_local(
     println!("============================================================");
     println!("Prompt (style tags): {}", prompt);
     println!("Lyrics (first 100 chars): {}...", lyrics_preview);
+    println!(
+        "Model: {}, steps: {:?}, guidance scale: {:?}",
+        model, inference_steps, guidance_scale
+    );
     println!("Duration: {}, BPM: {}", duration, bpm);
     println!("URL: {}", local_api_url);
     println!("============================================================\n");
@@ -831,9 +907,10 @@ fn generate_local(
         let release_payload = LocalReleaseTaskRequest {
             prompt: prompt.clone(),
             lyrics: lyrics.clone(),
-            model: Some("acestep-v15-turbo".to_string()),
+            model: Some(model),
             thinking: true,
-            inference_steps: None,
+            inference_steps,
+            guidance_scale,
             batch_size: 1,
         };
 
@@ -1211,6 +1288,7 @@ fn generate_local(
         let metadata = SongMetadata {
             song_name,
             artist,
+            tags,
             prompt,
             lyrics,
             duration,
@@ -1808,6 +1886,7 @@ pub fn scan_songs_in_dir(dir: &PathBuf, accepted: bool) -> Vec<SongEntry> {
                                 filename: metadata.filename.clone(),
                                 song_name: metadata.song_name,
                                 artist: metadata.artist,
+                                tags: normalize_tags(metadata.tags),
                                 created_at: metadata.created_at,
                                 file_size_bytes: file_size,
                                 mp4_filename: mp4_filename_field,
@@ -1874,11 +1953,18 @@ async fn get_song_details(
         Ok(content) => {
             match serde_json::from_str::<SongMetadata>(&content) {
                 Ok(metadata) => {
+                    let mut metadata_fields = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+                        .unwrap_or_default();
+                    for field in ["song_name", "artist", "tags", "prompt", "lyrics"] {
+                        metadata_fields.remove(field);
+                    }
                     (StatusCode::OK, Json(SongDetails {
                         song_name: metadata.song_name,
                         artist: metadata.artist,
+                        tags: normalize_tags(metadata.tags),
                         prompt: metadata.prompt,
                         lyrics: metadata.lyrics,
+                        metadata_fields,
                     })).into_response()
                 }
                 Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse {
@@ -2471,6 +2557,17 @@ async fn main() -> Result<()> {
     println!("📁 Accepted directory: {}", state.accepted_dir);
     if state.local_api {
         println!("🔌 Using local AceStep API: {}", local_api_url);
+
+        // Check if local server is reachable
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        let is_reachable = client.get(&local_api_url).send().await.is_ok();
+        if !is_reachable {
+            println!("⚠️  Warning: Local AceStep API server is not reachable at {}", local_api_url);
+            println!("   Song generation will fail. Start the local server first.");
+        }
     } else {
         println!("☁️  Using ACEMusic cloud API");
     }
@@ -2528,4 +2625,157 @@ async fn main() -> Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::{
+        normalize_tags, scan_songs_in_dir, validate_local_generation_settings, GenerateRequest,
+        LocalReleaseTaskRequest, SongMetadata,
+    };
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    #[test]
+    fn normalizes_tags_by_trimming_and_deduplicating_case_insensitively() {
+        let tags = normalize_tags(vec![
+            " Jazz ".to_string(),
+            "jazz".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "Rock".to_string(),
+            " ROCK ".to_string(),
+        ]);
+
+        assert_eq!(tags, vec!["Jazz", "Rock"]);
+    }
+
+    #[test]
+    fn legacy_sidecars_without_tags_deserialize_with_an_empty_tag_list() {
+        let metadata: SongMetadata = serde_json::from_value(serde_json::json!({
+            "song_name": "Old Song",
+            "artist": "Old Artist",
+            "prompt": "ambient",
+            "lyrics": "",
+            "duration": 180,
+            "bpm": 120,
+            "model": "legacy",
+            "filename": "old_song.mp3",
+            "created_at": "2025-01-01T00:00:00Z",
+            "file_size_bytes": 0
+        }))
+        .unwrap();
+
+        assert!(metadata.tags.is_empty());
+    }
+
+    #[test]
+    fn directory_scan_includes_normalized_tags_in_list_entries() {
+        let dir = std::env::temp_dir().join(format!("music_creator_tags_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tagged_song.mp3"), []).unwrap();
+        let metadata = SongMetadata {
+            song_name: "Tagged Song".to_string(),
+            artist: "Artist".to_string(),
+            tags: vec![" Jazz ".to_string(), "jazz".to_string(), "Rock".to_string()],
+            prompt: "ambient".to_string(),
+            lyrics: String::new(),
+            duration: 180,
+            bpm: 120,
+            model: "test".to_string(),
+            filename: "tagged_song.mp3".to_string(),
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+            file_size_bytes: 0,
+        };
+        fs::write(
+            dir.join("tagged_song.json"),
+            serde_json::to_string(&metadata).unwrap(),
+        )
+        .unwrap();
+
+        let songs = scan_songs_in_dir(&PathBuf::from(&dir), false);
+
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].tags, vec!["Jazz", "Rock"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn song_details_serialization_keeps_other_metadata_fields() {
+        let details = super::SongDetails {
+            song_name: "Tagged Song".to_string(),
+            artist: "Artist".to_string(),
+            tags: vec!["Jazz".to_string()],
+            prompt: "ambient".to_string(),
+            lyrics: String::new(),
+            metadata_fields: serde_json::from_value(serde_json::json!({
+                "duration": 180,
+                "bpm": 120,
+                "custom_field": "keep me"
+            }))
+            .unwrap(),
+        };
+
+        let value = serde_json::to_value(details).unwrap();
+
+        assert_eq!(value["tags"], serde_json::json!(["Jazz"]));
+        assert_eq!(value["duration"], 180);
+        assert_eq!(value["bpm"], 120);
+        assert_eq!(value["custom_field"], "keep me");
+    }
+
+    #[test]
+    fn local_release_payload_includes_base_model_guidance_settings() {
+        let payload = LocalReleaseTaskRequest {
+            prompt: "warm indie pop with female vocals".to_string(),
+            lyrics: "[verse]Hello".to_string(),
+            model: Some("acestep-v15-base".to_string()),
+            thinking: true,
+            inference_steps: Some(60),
+            guidance_scale: Some(6.0),
+            batch_size: 1,
+        };
+
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["model"], "acestep-v15-base");
+        assert_eq!(value["inference_steps"], 60);
+        assert_eq!(value["guidance_scale"], 6.0);
+    }
+
+    #[test]
+    fn local_settings_accept_base_model_female_vocal_tuning_values() {
+        let request = GenerateRequest {
+            song_name: "Test Song".to_string(),
+            artist: "Test Artist".to_string(),
+            tags: Vec::new(),
+            lyrics: "[verse]Hello".to_string(),
+            prompt: "natural female vocals".to_string(),
+            duration: 180,
+            bpm: 120,
+            local_model: "acestep-v15-base".to_string(),
+            inference_steps: Some(60),
+            guidance_scale: Some(6.0),
+        };
+
+        assert!(validate_local_generation_settings(&request).is_ok());
+    }
+
+    #[test]
+    fn local_settings_reject_too_many_turbo_inference_steps() {
+        let request = GenerateRequest {
+            song_name: "Test Song".to_string(),
+            artist: "Test Artist".to_string(),
+            tags: Vec::new(),
+            lyrics: "[verse]Hello".to_string(),
+            prompt: "natural female vocals".to_string(),
+            duration: 180,
+            bpm: 120,
+            local_model: "acestep-v15-turbo".to_string(),
+            inference_steps: Some(60),
+            guidance_scale: None,
+        };
+
+        assert!(validate_local_generation_settings(&request).is_err());
+    }
 }

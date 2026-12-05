@@ -92,6 +92,12 @@ The current preset is `Anima` (Q8_0 quantization) for anime-style artistic album
 | `POST` | `/thumbnail/{filename}` | Generate AI thumbnail for a song |
 | `POST` | `/convert/{filename}` | Convert MP3 to MP4 with thumbnail |
 
+### Local ACE-Step Generation Tuning
+
+When using `--local-api` (or `LOCAL_API=true`), the generation form can set `local_model`, `inference_steps`, and `guidance_scale`; these are forwarded to the local `/release_task` API. The cloud API ignores these local-only settings.
+
+Turbo remains the default and is optimized for about 8 steps; classifier-free guidance is ignored by Turbo. For CFG tuning, select Base or SFT instead. ACE-Step documents Base/SFT guidance scales in the 1–15 range and recommends roughly 32–64 steps; a reasonable starting experiment for a female vocal is guidance `6.0` and 60 steps. Higher step counts take longer and may not improve the result.
+
 ## Project Structure
 
 ```

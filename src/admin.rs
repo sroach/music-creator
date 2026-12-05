@@ -681,6 +681,31 @@ pub async fn list_songs(
 
 // ─── Song Upload ───────────────────────────────────────────────────────
 
+fn metadata_tags(metadata: &serde_json::Value) -> Vec<String> {
+    metadata
+        .get("tags")
+        .and_then(serde_json::Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_metadata_tags(metadata: &mut serde_json::Value, tags: Vec<String>) -> bool {
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert(
+            "tags".to_string(),
+            serde_json::json!(crate::normalize_tags(tags)),
+        );
+        true
+    } else {
+        false
+    }
+}
+
 pub async fn upload_song(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -700,6 +725,7 @@ pub async fn upload_song(
     let mut lyrics = String::new();
     let mut duration: u32 = 180;
     let mut bpm: u32 = 120;
+    let mut tags: Option<Vec<String>> = None;
 
     while let Some(field) = multipart.next_field().await.unwrap() {
         let name = field.name().map(|s| s.to_string());
@@ -714,6 +740,14 @@ pub async fn upload_song(
             Some("artist") => artist = String::from_utf8_lossy(&data).to_string(),
             Some("prompt") => prompt = String::from_utf8_lossy(&data).to_string(),
             Some("lyrics") => lyrics = String::from_utf8_lossy(&data).to_string(),
+            Some("tags") => {
+                tags = Some(
+                    String::from_utf8_lossy(&data)
+                        .split(',')
+                        .map(str::to_string)
+                        .collect(),
+                )
+            }
             Some("duration") => {
                 if let Ok(d) = String::from_utf8_lossy(&data).trim().parse() {
                     duration = d;
@@ -735,6 +769,45 @@ pub async fn upload_song(
         )
             .into_response();
     }
+
+    let metadata_json = if let Some(json_str) = &json_data {
+        match serde_json::from_str::<serde_json::Value>(json_str) {
+            Ok(mut metadata) => {
+                if metadata.is_object() {
+                    let metadata_tags = metadata_tags(&metadata);
+                    let upload_tags = tags
+                        .clone()
+                        .filter(|tags| !crate::normalize_tags(tags.clone()).is_empty());
+                    set_metadata_tags(&mut metadata, upload_tags.unwrap_or(metadata_tags));
+                    Some(serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| json_str.clone()))
+                } else if tags
+                    .as_ref()
+                    .is_some_and(|tags| !crate::normalize_tags(tags.clone()).is_empty())
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": "Uploaded metadata must be a JSON object to add tags"})),
+                    )
+                        .into_response();
+                } else {
+                    Some(json_str.clone())
+                }
+            }
+            Err(_) if tags
+                .as_ref()
+                .is_some_and(|tags| !crate::normalize_tags(tags.clone()).is_empty()) =>
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "Uploaded metadata is not valid JSON"})),
+                )
+                    .into_response();
+            }
+            Err(_) => Some(json_str.clone()),
+        }
+    } else {
+        None
+    };
 
     let safe_name = song_name
         .replace(' ', "_")
@@ -770,12 +843,13 @@ pub async fn upload_song(
 
     let file_size = mp3_path.metadata().map(|m| m.len() as usize).unwrap_or(0);
 
-    if let Some(json_str) = &json_data {
+    if let Some(json_str) = metadata_json {
         let _ = fs::write(accepted_dir.join(format!("{}.json", base)), json_str);
     } else {
         let metadata = crate::SongMetadata {
             song_name: if song_name.is_empty() { "Unknown".to_string() } else { song_name },
             artist: if artist.is_empty() { "Unknown".to_string() } else { artist },
+            tags: crate::normalize_tags(tags.unwrap_or_default()),
             prompt: if prompt.is_empty() { "Uploaded".to_string() } else { prompt },
             lyrics,
             duration,
@@ -854,7 +928,17 @@ pub async fn update_song(
                 }
             }
             Some("json") => {
-                if fs::write(song_dir.join(format!("{}.json", base)), &data).is_ok() {
+                let normalized_data = serde_json::from_slice::<serde_json::Value>(&data)
+                    .ok()
+                    .and_then(|mut metadata| {
+                        if metadata.get("tags").is_some() {
+                            let tags = metadata_tags(&metadata);
+                            set_metadata_tags(&mut metadata, tags);
+                        }
+                        serde_json::to_vec_pretty(&metadata).ok()
+                    })
+                    .unwrap_or(data.to_vec());
+                if fs::write(song_dir.join(format!("{}.json", base)), normalized_data).is_ok() {
                     has_updates = true;
                 }
             }
@@ -1031,4 +1115,26 @@ pub async fn move_song(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::{metadata_tags, set_metadata_tags};
+
+    #[test]
+    fn normalizing_metadata_tags_preserves_unrelated_fields() {
+        let mut metadata = serde_json::json!({
+            "song_name": "Uploaded Song",
+            "duration": 180,
+            "custom_field": "keep me",
+            "tags": [" Jazz ", "jazz", "Rock"]
+        });
+        let tags = metadata_tags(&metadata);
+
+        assert!(set_metadata_tags(&mut metadata, tags));
+
+        assert_eq!(metadata["tags"], serde_json::json!(["Jazz", "Rock"]));
+        assert_eq!(metadata["duration"], 180);
+        assert_eq!(metadata["custom_field"], "keep me");
+    }
 }

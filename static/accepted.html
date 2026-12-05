@@ -140,6 +140,31 @@
             color: var(--color-text-secondary);
         }
 
+        .tag-filter {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-1);
+            padding: var(--space-3) var(--space-4);
+            border-bottom: 1px solid var(--color-border);
+        }
+
+        .tag-filter label {
+            font-size: var(--font-size-xs);
+            font-weight: var(--font-weight-medium);
+            color: var(--color-text-secondary);
+        }
+
+        .tag-filter select {
+            width: 100%;
+            padding: var(--space-2) var(--space-3);
+            font-family: var(--font-family);
+            font-size: var(--font-size-sm);
+            color: var(--color-text);
+            background: var(--color-surface);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+        }
+
         .song-list {
             flex: 1;
             overflow-y: auto;
@@ -652,6 +677,12 @@
                 <div class="list-panel-header">
                     <span id="listHeader">Select a video to play</span>
                 </div>
+                <div class="tag-filter" id="tagFilterContainer" style="display: none;">
+                    <label for="tagFilter">Filter by tag</label>
+                    <select id="tagFilter">
+                        <option value="">All tags</option>
+                    </select>
+                </div>
                 <div id="songList" class="song-list">
                     <div class="loading-state">
                         <div class="spinner"></div>
@@ -762,6 +793,8 @@
         const countBadge = document.getElementById('countBadge');
         const countText = document.getElementById('countText');
         const listHeader = document.getElementById('listHeader');
+        const tagFilterContainer = document.getElementById('tagFilterContainer');
+        const tagFilter = document.getElementById('tagFilter');
         const playerPlaceholder = document.getElementById('playerPlaceholder');
         const playerWrapper = document.getElementById('playerWrapper');
         const mainPlayer = document.getElementById('mainPlayer');
@@ -776,10 +809,13 @@
         const lyricsToggleBtn = document.getElementById('lyricsToggleBtn');
 
         let allSongs = [];
+        let acceptedSongs = [];
         let currentSong = null;
         let currentSongIndex = -1;
         let currentLyrics = '';
         let lyricsVisible = false;
+
+        tagFilter.addEventListener('change', renderFilteredSongs);
 
         function formatDate(dateStr) {
             try {
@@ -795,10 +831,13 @@
         }
 
         function renderSongList(songs) {
-            const acceptedWithVideo = songs.filter(s => s.accepted === true && s.mp4_filename != null);
-            allSongs = acceptedWithVideo;
+            const tagCount = updateTagFilter(songs);
+            acceptedSongs = songs.filter(s => s.accepted === true && s.mp4_filename != null);
 
-            if (acceptedWithVideo.length === 0) {
+            if (acceptedSongs.length === 0) {
+                allSongs = [];
+                tagFilterContainer.style.display = 'none';
+                if (currentSong) stopCurrentSong();
                 songList.innerHTML = `
                     <div class="empty-state">
                         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -814,11 +853,65 @@
                 return;
             }
 
-            countBadge.style.display = 'inline-flex';
-            countText.textContent = acceptedWithVideo.length + ' video' + (acceptedWithVideo.length !== 1 ? 's' : '');
-            listHeader.textContent = acceptedWithVideo.length + ' video' + (acceptedWithVideo.length !== 1 ? 's' : '');
+            tagFilterContainer.style.display = tagCount > 0 ? 'flex' : 'none';
+            renderFilteredSongs();
+        }
 
-            songList.innerHTML = acceptedWithVideo.map(song => {
+        function updateTagFilter(songs) {
+            const tagsByKey = new Map();
+            songs.forEach(song => {
+                (Array.isArray(song.tags) ? song.tags : []).forEach(tag => {
+                    if (typeof tag !== 'string') return;
+                    const displayTag = tag.trim();
+                    const tagKey = displayTag.toLowerCase();
+                    if (tagKey && !tagsByKey.has(tagKey)) {
+                        tagsByKey.set(tagKey, displayTag);
+                    }
+                });
+            });
+
+            const selectedTag = tagFilter.value;
+            tagFilter.replaceChildren();
+            const allOption = document.createElement('option');
+            allOption.value = '';
+            allOption.textContent = 'All tags';
+            tagFilter.append(allOption);
+            tagsByKey.forEach((displayTag, tagKey) => {
+                const option = document.createElement('option');
+                option.value = tagKey;
+                option.textContent = displayTag;
+                tagFilter.append(option);
+            });
+            tagFilter.value = tagsByKey.has(selectedTag) ? selectedTag : '';
+            return tagsByKey.size;
+        }
+
+        function renderFilteredSongs() {
+            const selectedTag = tagFilter.value;
+            const filteredSongs = filterSongsByTag(acceptedSongs, selectedTag);
+            allSongs = filteredSongs;
+
+            if (currentSong && !filteredSongs.some(song => song.filename === currentSong.mp3Filename)) {
+                stopCurrentSong();
+            }
+
+            countBadge.style.display = 'inline-flex';
+            countText.textContent = filteredSongs.length + ' video' + (filteredSongs.length !== 1 ? 's' : '');
+            listHeader.textContent = filteredSongs.length > 0
+                ? filteredSongs.length + ' video' + (filteredSongs.length !== 1 ? 's' : '')
+                : 'No matching videos';
+
+            if (filteredSongs.length === 0) {
+                songList.innerHTML = `
+                    <div class="empty-state">
+                        <div>No accepted videos match this tag.</div>
+                        <div style="margin-top: var(--space-1);">Choose another tag or select All tags.</div>
+                    </div>
+                `;
+                return;
+            }
+
+            songList.innerHTML = filteredSongs.map(song => {
                 const safeName = song.mp4_filename.replace('.mp4', '');
                 const thumbnailSrc = 'accepted/' + safeName + '.png';
                 const mp3Filename = song.filename || (song.mp4_filename ? song.mp4_filename.replace('.mp4', '.mp3') : null);
@@ -842,6 +935,38 @@
 
             wireUpSongItems();
             wireUpRegenButtons();
+
+            if (currentSong) {
+                const activeItem = Array.from(document.querySelectorAll('.song-item'))
+                    .find(item => item.dataset.filename === currentSong.mp3Filename);
+                if (activeItem) {
+                    activeItem.classList.add('active');
+                    currentSongIndex = Array.from(document.querySelectorAll('.song-item')).indexOf(activeItem);
+                }
+            }
+        }
+
+        function filterSongsByTag(songs, selectedTag) {
+            if (!selectedTag) return songs;
+            return songs.filter(song =>
+                (Array.isArray(song.tags) ? song.tags : []).some(tag =>
+                    typeof tag === 'string' && tag.trim().toLowerCase() === selectedTag
+                )
+            );
+        }
+
+        function stopCurrentSong() {
+            mainPlayer.pause();
+            mainPlayer.removeAttribute('src');
+            mainPlayer.load();
+            playerWrapper.classList.remove('active');
+            playerPlaceholder.style.display = '';
+            lyricsOverlay.classList.remove('active');
+            lyricsVisible = false;
+            currentLyrics = '';
+            lyricsText.textContent = '';
+            currentSong = null;
+            currentSongIndex = -1;
         }
 
         function wireUpSongItems() {

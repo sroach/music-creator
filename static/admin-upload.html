@@ -202,6 +202,12 @@
             </div>
 
             <div class="form-group">
+                <label for="tags">Tags</label>
+                <input type="text" id="tags" name="tags" placeholder="e.g. jazz, instrumental, mellow">
+                <p class="hint">Optional; enter one or more tags separated by commas.</p>
+            </div>
+
+            <div class="form-group">
                 <label for="prompt">Style Prompt</label>
                 <input type="text" id="prompt" name="prompt" placeholder="Upbeat pop with electronic elements">
             </div>
@@ -231,7 +237,7 @@
                     <div>📄 Select JSON file (or leave empty to auto-generate)</div>
                     <div id="jsonName" class="file-name"></div>
                 </label>
-                <p class="hint">If provided, this JSON will be used as-is instead of auto-generating metadata.</p>
+                <p class="hint">If provided, this metadata is retained and tags from above are added.</p>
             </div>
 
             <div class="form-group">
@@ -303,6 +309,7 @@
             formData.append('lyrics', document.getElementById('lyrics').value);
             formData.append('duration', document.getElementById('duration').value);
             formData.append('bpm', document.getElementById('bpm').value);
+            formData.append('tags', document.getElementById('tags').value);
 
             try {
                 const resp = await fetch('upload', {

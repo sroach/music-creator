@@ -214,6 +214,7 @@
                 const resp = await fetch(`../song/${encodeURIComponent(FILENAME + '.mp3')}`);
                 if (!resp.ok) throw new Error('Song not found');
                 const song = await resp.json();
+                const metadata = { ...song, tags: undefined };
 
                 document.getElementById('content').innerHTML = `
                     <div class="song-info">
@@ -246,14 +247,15 @@
                         <div class="section-title">Update Metadata</div>
 
                         <div class="form-group">
+                            <label for="tags">Tags</label>
+                            <input type="text" id="tags" placeholder="e.g. jazz, instrumental, mellow">
+                            <p class="hint">Enter one or more tags separated by commas.</p>
+                        </div>
+
+                        <div class="form-group">
                             <label for="jsonContent">JSON Metadata</label>
-                            <textarea id="jsonContent" rows="10">${escapeHtml(song.prompt ? JSON.stringify({
-                                song_name: song.song_name,
-                                artist: song.artist,
-                                prompt: song.prompt,
-                                lyrics: song.lyrics
-                            }, null, 2) : '')}</textarea>
-                            <p class="hint">Edit the JSON metadata and click "Update Metadata" to save changes.</p>
+                            <textarea id="jsonContent" rows="10">${escapeHtml(JSON.stringify(metadata, null, 2))}</textarea>
+                            <p class="hint">Other metadata fields are preserved when you save.</p>
                         </div>
 
                         <div style="display: flex; gap: var(--space-3);">
@@ -266,6 +268,7 @@
                         </div>
                     </form>
                 `;
+                document.getElementById('tags').value = Array.isArray(song.tags) ? song.tags.join(', ') : '';
             } catch (err) {
                 document.getElementById('content').innerHTML = `<div class="loading">Error: ${escapeHtml(err.message)}</div>`;
             }
@@ -329,16 +332,25 @@
                 return;
             }
 
+            let metadata;
             try {
                 // Validate JSON
-                JSON.parse(jsonContent);
+                metadata = JSON.parse(jsonContent);
+                if (!metadata || Array.isArray(metadata) || typeof metadata !== 'object') {
+                    throw new Error('Metadata must be a JSON object.');
+                }
             } catch (e) {
                 showStatus('Invalid JSON: ' + e.message, 'error');
                 return;
             }
 
+            metadata.tags = document.getElementById('tags').value
+                .split(',')
+                .map(tag => tag.trim())
+                .filter(Boolean);
+
             const formData = new FormData();
-            formData.append('json', new Blob([jsonContent], { type: 'application/json' }), 'metadata.json');
+            formData.append('json', new Blob([JSON.stringify(metadata, null, 2)], { type: 'application/json' }), 'metadata.json');
 
             try {
                 const resp = await fetch(`song/${encodeURIComponent(FILENAME + '.mp3')}`, {
